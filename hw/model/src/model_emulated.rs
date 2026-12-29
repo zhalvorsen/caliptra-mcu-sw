@@ -286,27 +286,6 @@ impl McuHwModel for ModelEmulated {
             None
         };
 
-        let mut otp = Otp::new(
-            &clock.clone(),
-            OtpArgs {
-                fips_zeroization_cmd: fips_zeroization_cmd.clone(),
-                raw_memory: Some(otp_mem),
-                owner_pk_hash,
-                vendor_pk_hash: params.vendor_pk_hash,
-                vendor_pqc_type: params.vendor_pqc_type,
-                vendor_test_partition: params.vendor_test_partition.clone(),
-                ..Default::default()
-            },
-        )?;
-
-        // Get the partitions reference before passing OTP to the bus
-        let otp_partitions = otp.partitions_ref();
-        let otp_dai_log = params.log_otp_dai.then(|| otp.enable_dai_log());
-
-        // Share OTP partition data with the LC controller for transitions.
-        let mut lc = lc;
-        lc.set_otp_partitions(otp_partitions.clone());
-
         #[cfg(not(target_arch = "wasm32"))]
         let flash_storage = tempfile::tempdir()?;
         let create_flash_controller =
@@ -426,9 +405,31 @@ impl McuHwModel for ModelEmulated {
                 prod_dbg_unlock_keypairs: params.prod_dbg_unlock_keypairs.clone(),
                 cptra_obf_key: params.cptra_obf_key,
                 tb_services_cb: caliptra_tb_services_cb,
+                fuse_partitions: Otp::fuse_partitions(),
             })
             .expect("Failed to start Caliptra CPU");
         let soc_to_caliptra_bus = soc_to_caliptra_bus.unwrap();
+
+        let mut otp = Otp::new(
+            caliptra_cpu.bus.fuse_controller(),
+            OtpArgs {
+                fips_zeroization_cmd: fips_zeroization_cmd.clone(),
+                raw_memory: Some(otp_mem),
+                owner_pk_hash,
+                vendor_pk_hash: params.vendor_pk_hash,
+                vendor_pqc_type: params.vendor_pqc_type,
+                vendor_test_partition: params.vendor_test_partition.clone(),
+                ..Default::default()
+            },
+        )?;
+
+        // Get the partitions reference before passing OTP to the bus
+        let otp_partitions = otp.partitions_ref();
+        let otp_dai_log = params.log_otp_dai.then(|| otp.enable_dai_log());
+
+        // Share OTP partition data with the LC controller for transitions.
+        let mut lc = lc;
+        lc.set_otp_partitions(otp_partitions.clone());
 
         let mcu_mailbox0 = mcu_root_bus.mcu_mailbox0.clone();
         let mcu_mailbox1 = mcu_root_bus.mcu_mailbox1.clone();
