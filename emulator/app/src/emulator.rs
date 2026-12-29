@@ -603,6 +603,7 @@ impl Emulator {
             prod_dbg_unlock_keypairs: vec![],
             cptra_obf_key: DEFAULT_CPTRA_OBF_KEY,
             tb_services_cb: None,
+            fuse_partitions: Otp::fuse_partitions(),
         })
         .expect("Failed to start Caliptra CPU");
 
@@ -1065,7 +1066,7 @@ impl Emulator {
             .transpose()?;
 
         let otp = Otp::new(
-            &clock.clone(),
+            caliptra_cpu.bus.fuse_controller(),
             OtpArgs {
                 file_name: cli.otp,
                 owner_pk_hash,

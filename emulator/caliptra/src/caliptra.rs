@@ -15,6 +15,7 @@ Abstract:
 use caliptra_api_types::{DeviceLifecycle, SecurityState};
 use caliptra_emu_bus::{BusMmio, Clock};
 use caliptra_emu_cpu::{Cpu, CpuArgs, Pic};
+use caliptra_emu_periph::dma::otp_fc::OtpPartition;
 use caliptra_emu_periph::soc_reg::DebugManufService;
 use caliptra_emu_periph::{
     CaliptraRootBus, CaliptraRootBusArgs, DownloadIdevidCsrCb, MailboxInternal, MailboxRequester,
@@ -73,6 +74,8 @@ pub struct StartCaliptraArgs<'a> {
     pub prod_dbg_unlock_keypairs: Vec<(&'a [u8; 96], &'a [u8; 2592])>,
     pub cptra_obf_key: [u32; 8],
     pub tb_services_cb: Option<TbServicesCb>,
+    /// Fuse map of the fuse controller that Caliptra shares with the MCU.
+    pub fuse_partitions: Vec<OtpPartition>,
 }
 
 register_bitfields! [
@@ -197,6 +200,7 @@ pub fn start_caliptra(
         debug_intent: args.debug_intent,
         prod_dbg_unlock_keypairs: args.prod_dbg_unlock_keypairs.clone(),
         cptra_obf_key: args.cptra_obf_key,
+        fuse_partitions: args.fuse_partitions,
         ..Default::default()
     };
 

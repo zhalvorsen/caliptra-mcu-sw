@@ -9,30 +9,43 @@ File Name:
 Abstract:
 
     OpenTitan OTP Open Source Controller emulated device.
-    Supports 32-bit and 64-bit DAI access granularity with blank-check
-    enforcement matching hardware behavior.
+    The fuses and the direct access interface (DAI) are in the fuse controller
+    that the MCU shares with Caliptra. This adds the registers that Caliptra
+    does not use, provisioning, and storage between runs.
 
 --*/
-use caliptra_emu_bus::{Clock, ReadWriteRegister, Timer};
-use caliptra_emu_types::{RvAddr, RvData};
+use caliptra_emu_bus::{Bus, ReadWriteRegister};
+use caliptra_emu_periph::dma::otp_fc::{DaiCmd, FuseController, OtpPartition};
+use caliptra_emu_types::{RvAddr, RvData, RvSize};
 use caliptra_image_types::FwVerificationPqcKeyType;
 use caliptra_mcu_emulator_registers_generated::otp::OtpGenerated;
 use caliptra_mcu_registers_generated::fuses::{self};
-use caliptra_mcu_registers_generated::otp_ctrl::bits::{DirectAccessCmd, OtpStatus};
+use caliptra_mcu_registers_generated::otp_ctrl::{bits::OtpStatus, regs::OtpCtrl};
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek};
+use std::mem::offset_of;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 #[allow(unused_imports)] // Rust compiler doesn't like these
 use tock_registers::interfaces::{Readable, Writeable};
 
-/// OTP Digest constant default from caliptra-ss/src/fuse_ctrl/rtl/otp_ctrl_part_pkg.sv
-const DIGEST_CONST: u128 = 0xF98C48B1F93772844A22D4B78FE0266F;
-/// OTP Digest IV default from caliptra-ss/src/fuse_ctrl/rtl/otp_ctrl_part_pkg.sv
-const DIGEST_IV: u64 = 0x90C7F21F6224F027;
+/// Registers that are in the shared fuse controller.
+const OTP_STATUS: RvAddr = offset_of!(OtpCtrl, otp_status) as RvAddr;
+const DIRECT_ACCESS_REGWEN: RvAddr = offset_of!(OtpCtrl, direct_access_regwen) as RvAddr;
+const DIRECT_ACCESS_CMD: RvAddr = offset_of!(OtpCtrl, direct_access_cmd) as RvAddr;
+const DIRECT_ACCESS_ADDRESS: RvAddr = offset_of!(OtpCtrl, direct_access_address) as RvAddr;
+const DIRECT_ACCESS_WDATA_0: RvAddr =
+    offset_of!(OtpCtrl, dai_wdata_rf_direct_access_wdata_0) as RvAddr;
+const DIRECT_ACCESS_WDATA_1: RvAddr =
+    offset_of!(OtpCtrl, dai_wdata_rf_direct_access_wdata_1) as RvAddr;
+const DIRECT_ACCESS_RDATA_0: RvAddr =
+    offset_of!(OtpCtrl, dai_rdata_rf_direct_access_rdata_0) as RvAddr;
+const DIRECT_ACCESS_RDATA_1: RvAddr =
+    offset_of!(OtpCtrl, dai_rdata_rf_direct_access_rdata_1) as RvAddr;
+#[cfg(hw_rev = "latest")]
+const SECRET_DIGEST_READ_LOCK: RvAddr = offset_of!(OtpCtrl, secret_digest_read_lock) as RvAddr;
 
 const TOTAL_SIZE: usize = fuses::LIFE_CYCLE_BYTE_OFFSET + fuses::LIFE_CYCLE_BYTE_SIZE;
 
@@ -40,7 +53,6 @@ const TOTAL_SIZE: usize = fuses::LIFE_CYCLE_BYTE_OFFSET + fuses::LIFE_CYCLE_BYTE
 #[derive(Deserialize, Serialize)]
 struct OtpState {
     partitions: Vec<u8>,
-    calculate_digests_on_reset: HashSet<usize>,
     digests: Vec<u32>,
 }
 
@@ -68,24 +80,18 @@ pub struct OtpArgs {
 pub struct Otp {
     /// File to store the OTP partitions.
     file: Option<File>,
-    direct_access_address: u32,
-    direct_access_buffer: u32,
-    direct_access_buffer_hi: u32,
-    direct_access_cmd: ReadWriteRegister<u32, DirectAccessCmd::Register>,
-    status: ReadWriteRegister<u32, OtpStatus::Register>,
-    /// DAI error code, read from the error code register at `DAI_ERR_CODE_INDEX`.
-    /// 0 = NoError, 4 = MacroWriteBlankError, 5 = AccessError.
-    dai_err_code: u32,
-    timer: Timer,
+    /// Fuses and DAI, shared with Caliptra.
+    fuse_controller: FuseController,
     partitions: Rc<RefCell<Vec<u8>>>,
+    /// Digests as of the last reset.
     digests: [u32; fuses::OTP_PARTITIONS.len() * 2],
-    /// Partitions to calculate digests for on reset.
-    calculate_digests_on_reset: HashSet<usize>,
     generated: OtpGenerated,
     fips_zeroization_cmd: Rc<Cell<bool>>,
     /// Log of DAI read / write / digest commands, if enabled with
     /// `enable_dai_log`.
     dai_log: Option<Rc<RefCell<Vec<String>>>>,
+    /// Running DAI command to add to `dai_log` when it completes.
+    pending_log: Option<DaiCmd>,
 }
 
 // Ensure that we save the state before we drop the OTP instance.
@@ -100,7 +106,8 @@ impl Drop for Otp {
 
 #[allow(dead_code)]
 impl Otp {
-    pub fn new(clock: &Clock, args: OtpArgs) -> Result<Self, std::io::Error> {
+    /// `fuse_controller` must have the partitions from [`Otp::fuse_partitions`].
+    pub fn new(fuse_controller: FuseController, args: OtpArgs) -> Result<Self, std::io::Error> {
         let file = if let Some(path) = args.file_name {
             Some(
                 std::fs::File::options()
@@ -114,7 +121,12 @@ impl Otp {
             None
         };
 
-        let mut partitions = vec![0u8; TOTAL_SIZE];
+        let partitions = fuse_controller.fuses();
+        assert_eq!(
+            partitions.borrow().len(),
+            TOTAL_SIZE,
+            "The fuse controller has the wrong fuse map"
+        );
 
         if let Some(raw_memory) = args.raw_memory {
             if raw_memory.len() > TOTAL_SIZE {
@@ -123,26 +135,18 @@ impl Otp {
                     "Raw memory is too large",
                 ))?;
             }
-            partitions[..raw_memory.len()].copy_from_slice(&raw_memory);
+            partitions.borrow_mut()[..raw_memory.len()].copy_from_slice(&raw_memory);
         }
-
-        let partitions = Rc::new(RefCell::new(partitions));
 
         let mut otp = Self {
             file,
-            direct_access_address: 0,
-            direct_access_buffer: 0,
-            direct_access_buffer_hi: 0,
-            direct_access_cmd: 0u32.into(),
-            status: OtpStatus::DaiIdle::SET.value.into(),
-            dai_err_code: 0,
-            calculate_digests_on_reset: HashSet::new(),
-            timer: Timer::new(clock),
+            fuse_controller,
             partitions,
             digests: [0; fuses::OTP_PARTITIONS.len() * 2],
             generated: OtpGenerated::default(),
             fips_zeroization_cmd: args.fips_zeroization_cmd.clone(),
             dai_log: None,
+            pending_log: None,
         };
         otp.read_from_file()?;
         if let Some(mut vendor_pk_hash) = args.vendor_pk_hash {
@@ -240,8 +244,7 @@ impl Otp {
             }
         }
 
-        // if there were digests that were pending a reset, then calculate them now
-        otp.calculate_digests()?;
+        otp.latch_digests()?;
         Ok(otp)
     }
 
@@ -294,75 +297,97 @@ impl Otp {
             .clone()
     }
 
-    fn log_dai(&self, entry: impl FnOnce() -> String) {
-        if let Some(log) = &self.dai_log {
-            log.borrow_mut().push(entry());
-        }
-    }
-
-    #[cfg(hw_rev = "latest")]
-    fn vendor_hash_write_locked(&mut self, addr: usize) -> bool {
-        use caliptra_mcu_emulator_registers_generated::otp::OtpPeripheral;
-
-        let manuf_start = fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_0.byte_offset;
-        let manuf_end = fuses::OTP_CPTRA_CORE_PQC_KEY_TYPE_0.byte_offset
-            + fuses::OTP_CPTRA_CORE_PQC_KEY_TYPE_0.byte_size;
-        if (manuf_start..manuf_end).contains(&addr) {
-            return self.generated.read_manuf_pk_hash_volatile_lock() & 1 != 0;
-        }
-
-        // Production hash/PQC pairs are contiguous; bit 0 protects slot 1.
-        let prod_start = fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_1.byte_offset;
-        let prod_end = fuses::OTP_CPTRA_CORE_PQC_KEY_TYPE_15.byte_offset
-            + fuses::OTP_CPTRA_CORE_PQC_KEY_TYPE_15.byte_size;
-        let slot_size = fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_2.byte_offset - prod_start;
-        (prod_start..prod_end).contains(&addr)
-            && self.generated.read_vendor_pk_hash_volatile_lock()
-                & (1 << ((addr - prod_start) / slot_size))
-                != 0
-    }
-
-    fn calculate_digests(&mut self) -> Result<(), std::io::Error> {
-        let partitions = self.calculate_digests_on_reset.clone();
-        for partition in partitions {
-            self.calculate_digest(partition);
-        }
-        self.calculate_digests_on_reset.clear();
-        self.save_to_file()
-    }
-
-    fn calculate_digest(&mut self, partition: usize) {
-        let p = match fuses::OTP_PARTITIONS.get(partition) {
-            Some(p) => p,
-            None => return,
-        };
-        // Skip lifecycle partition — it has no software/hardware digest
-        if !p.sw_digest && !p.hw_digest {
+    /// Log the DAI command that was running, if it has completed.
+    fn flush_dai_log(&mut self) {
+        if self.dai_status() & OtpStatus::DaiIdle::SET.value == 0 {
             return;
         }
-        let addr = p.byte_offset;
-        let size = p.byte_size;
-        let partitions = self.partitions.borrow();
-        let digest = caliptra_mcu_otp_digest::caliptra_mcu_otp_digest(
-            &partitions[addr..addr + size],
-            DIGEST_IV,
-            DIGEST_CONST,
-        );
-        self.digests[partition * 2] = (digest & 0xffff_ffff) as u32;
-        self.digests[partition * 2 + 1] = (digest >> 32) as u32;
+        let (Some(cmd), Some(log)) = (self.pending_log.take(), self.dai_log.clone()) else {
+            return;
+        };
+        let addr = self.fc_read(DIRECT_ACCESS_ADDRESS);
+        let (name, data) = match cmd {
+            DaiCmd::Read => ("RD ", [DIRECT_ACCESS_RDATA_0, DIRECT_ACCESS_RDATA_1]),
+            DaiCmd::Write => ("WR ", [DIRECT_ACCESS_WDATA_0, DIRECT_ACCESS_WDATA_1]),
+            DaiCmd::Digest => ("DIG", [DIRECT_ACCESS_RDATA_0, DIRECT_ACCESS_RDATA_1]),
+            DaiCmd::Zeroize => ("ZER", [DIRECT_ACCESS_RDATA_0, DIRECT_ACCESS_RDATA_1]),
+        };
+        let [lo, hi] = data.map(|offset| self.fc_read(offset));
+        let error = match self.fuse_controller.dai_error() {
+            Some(error) => format!(" ({error:?})"),
+            None => String::new(),
+        };
+        log.borrow_mut().push(format!(
+            "DAI {name} @ 0x{addr:04x}: data=0x{hi:08x}_{lo:08x}{error}"
+        ));
+    }
+
+    /// Fuse map for the fuse controller that this device shares with Caliptra.
+    pub fn fuse_partitions() -> Vec<OtpPartition> {
+        fuses::OTP_PARTITIONS
+            .iter()
+            .enumerate()
+            .map(|(i, p)| OtpPartition {
+                byte_offset: p.byte_offset,
+                byte_size: p.byte_size,
+                secret: p.secret,
+                zeroizable: p.zeroizable,
+                hw_digest: p.hw_digest,
+                digest_offset: p.digest_offset,
+                scramble_key: scramble_key(i),
+            })
+            .collect()
+    }
+
+    fn fc_read(&mut self, offset: RvAddr) -> RvData {
+        self.fuse_controller.read(RvSize::Word, offset).unwrap()
+    }
+
+    fn fc_write(&mut self, offset: RvAddr, val: RvData) {
+        self.fuse_controller
+            .write(RvSize::Word, offset, val)
+            .unwrap();
+    }
+
+    fn dai_status(&mut self) -> u32 {
+        self.fc_read(OTP_STATUS)
+    }
+
+    /// DAI error code, read from the error code register at `DAI_ERR_CODE_INDEX`.
+    fn dai_err_code(&self) -> u32 {
+        self.fuse_controller
+            .dai_error()
+            .map_or(0, |error| error as u32)
+    }
+
+    /// The hardware reads the digests from the fuses when it comes out of reset.
+    fn latch_digests(&mut self) -> Result<(), std::io::Error> {
+        for (partition, digest) in fuses::OTP_PARTITIONS
+            .iter()
+            .zip(self.digests.chunks_exact_mut(2))
+        {
+            if let Some(offset) = partition.digest_offset {
+                let partitions = self.partitions.borrow();
+                for (word, fuse) in digest
+                    .iter_mut()
+                    .zip(partitions[offset..offset + 8].chunks_exact(4))
+                {
+                    *word = u32::from_le_bytes(fuse.try_into().unwrap());
+                }
+            }
+        }
+        self.save_to_file()
     }
 
     fn get_state(&self) -> OtpState {
         OtpState {
             partitions: self.partitions.borrow().clone(),
-            calculate_digests_on_reset: self.calculate_digests_on_reset.clone(),
             digests: self.digests.to_vec(),
         }
     }
 
     fn load_state(&mut self, state: &OtpState) {
         *self.partitions.borrow_mut() = state.partitions.clone();
-        self.calculate_digests_on_reset = state.calculate_digests_on_reset.clone();
         self.digests.copy_from_slice(&state.digests);
     }
 
@@ -410,65 +435,24 @@ impl Otp {
     }
 }
 
-/// OTP error codes matching the hardware definition.
-const OTP_ERR_MACRO_WRITE_BLANK: u32 = 4;
-const OTP_ERR_ACCESS: u32 = 5;
-
 /// Index of the error code register of the DAI. The DAI follows the
 /// partitions (`DaiIdx` in the RTL).
 const DAI_ERR_CODE_INDEX: usize = fuses::OTP_PARTITIONS.len();
 // `read_err_code_rf_err_code_24` handles the register at `DAI_ERR_CODE_INDEX`.
 const _: () = assert!(DAI_ERR_CODE_INDEX == 24);
 
-/// Returns true if `byte_addr` falls within a 64-bit access granule region.
-/// Secret partition data, digest fields, and trailing ZER markers use 64-bit
-/// granularity; ordinary non-secret partition data uses 32-bit granularity.
-fn is_64bit_granule(byte_addr: usize) -> bool {
-    for p in fuses::OTP_PARTITIONS {
-        if byte_addr < p.byte_offset || byte_addr >= p.byte_offset + p.byte_size {
-            continue;
-        }
-        // Secret (scrambled) partitions use 64-bit granules for all data.
-        if p.secret {
-            return true;
-        }
-        // Digest fields always use 64-bit granules.
-        if let Some(digest_off) = p.digest_offset {
-            if byte_addr >= digest_off && byte_addr < digest_off + 8 {
-                return true;
-            }
-        }
-        // Zeroizable partitions have a trailing 64-bit ZER marker.
-        if p.zeroizable {
-            let zer_offset = p.byte_offset + p.byte_size - 8;
-            if byte_addr >= zer_offset && byte_addr < zer_offset + 8 {
-                return true;
-            }
-        }
-        return false;
-    }
-    false
-}
-
-/// Returns the PRESENT scrambling key for a secret partition, or None if
-/// the address is in a non-secret partition.
-fn scramble_key_for_addr(byte_addr: usize) -> Option<u128> {
-    for (i, p) in fuses::OTP_PARTITIONS.iter().enumerate() {
-        if byte_addr < p.byte_offset || byte_addr >= p.byte_offset + p.byte_size {
-            continue;
-        }
-        return match i {
-            1 => Some(caliptra_mcu_otp_digest::OTP_SCRAMBLE_KEYS[0]),
-            2 => Some(caliptra_mcu_otp_digest::OTP_SCRAMBLE_KEYS[1]),
-            3 => Some(caliptra_mcu_otp_digest::OTP_SCRAMBLE_KEYS[2]),
-            4 => Some(caliptra_mcu_otp_digest::OTP_SCRAMBLE_KEYS[3]),
-            5 => Some(caliptra_mcu_otp_digest::OTP_SCRAMBLE_KEYS[4]),
-            7 => Some(caliptra_mcu_otp_digest::OTP_SCRAMBLE_KEYS[6]),
-            13 => Some(caliptra_mcu_otp_digest::OTP_SCRAMBLE_KEYS[5]),
-            _ => None,
-        };
-    }
-    None
+/// PRESENT key that scrambles a partition, if any.
+fn scramble_key(partition: usize) -> Option<u128> {
+    let key = match partition {
+        // UDS and field entropy
+        1..=5 => partition - 1,
+        // Lifecycle transition tokens
+        7 => 6,
+        // Vendor secrets
+        13 => 5,
+        _ => return None,
+    };
+    Some(caliptra_mcu_otp_digest::OTP_SCRAMBLE_KEYS[key])
 }
 
 impl caliptra_mcu_emulator_registers_generated::otp::OtpPeripheral for Otp {
@@ -476,8 +460,28 @@ impl caliptra_mcu_emulator_registers_generated::otp::OtpPeripheral for Otp {
         Some(&mut self.generated)
     }
 
-    fn read_otp_status(&mut self) -> caliptra_emu_bus::ReadWriteRegister<u32, OtpStatus::Register> {
-        ReadWriteRegister::new(self.status.reg.get())
+    fn read_otp_status(&mut self) -> ReadWriteRegister<u32, OtpStatus::Register> {
+        self.flush_dai_log();
+        self.dai_status().into()
+    }
+
+    fn read_direct_access_regwen(
+        &mut self,
+    ) -> ReadWriteRegister<
+        u32,
+        caliptra_mcu_registers_generated::otp_ctrl::bits::DirectAccessRegwen::Register,
+    > {
+        self.fc_read(DIRECT_ACCESS_REGWEN).into()
+    }
+
+    fn write_direct_access_regwen(
+        &mut self,
+        val: ReadWriteRegister<
+            u32,
+            caliptra_mcu_registers_generated::otp_ctrl::bits::DirectAccessRegwen::Register,
+        >,
+    ) {
+        self.fc_write(DIRECT_ACCESS_REGWEN, val.reg.get());
     }
 
     fn write_direct_access_address(
@@ -487,10 +491,7 @@ impl caliptra_mcu_emulator_registers_generated::otp::OtpPeripheral for Otp {
             caliptra_mcu_registers_generated::otp_ctrl::bits::DirectAccessAddress::Register,
         >,
     ) {
-        let val = val.reg.get();
-        if (val as usize) < TOTAL_SIZE {
-            self.direct_access_address = val;
-        }
+        self.fc_write(DIRECT_ACCESS_ADDRESS, val.reg.get());
     }
 
     fn read_direct_access_address(
@@ -499,7 +500,7 @@ impl caliptra_mcu_emulator_registers_generated::otp::OtpPeripheral for Otp {
         u32,
         caliptra_mcu_registers_generated::otp_ctrl::bits::DirectAccessAddress::Register,
     > {
-        self.direct_access_address.into()
+        self.fc_read(DIRECT_ACCESS_ADDRESS).into()
     }
 
     fn write_direct_access_cmd(
@@ -509,42 +510,90 @@ impl caliptra_mcu_emulator_registers_generated::otp::OtpPeripheral for Otp {
             caliptra_mcu_registers_generated::otp_ctrl::bits::DirectAccessCmd::Register,
         >,
     ) {
+        self.flush_dai_log();
         let val = val.reg.get();
-        if val.count_ones() > 1 {
-            return;
-        };
-        self.direct_access_cmd.reg.set(val);
-        self.timer.schedule_poll_in(2);
-        self.status.reg.set(OtpStatus::DaiIdle::CLEAR.value);
+        if self.fc_read(DIRECT_ACCESS_REGWEN) != 0 {
+            self.pending_log = DaiCmd::try_from(val).ok();
+        }
+        self.fc_write(DIRECT_ACCESS_CMD, val);
     }
 
     fn read_dai_rdata_rf_direct_access_rdata_0(&mut self) -> RvData {
-        self.direct_access_buffer
+        self.fc_read(DIRECT_ACCESS_RDATA_0)
     }
 
     fn read_dai_rdata_rf_direct_access_rdata_1(&mut self) -> RvData {
-        self.direct_access_buffer_hi
+        self.fc_read(DIRECT_ACCESS_RDATA_1)
     }
 
     fn read_err_code_rf_err_code_24(
         &mut self,
-    ) -> caliptra_emu_bus::ReadWriteRegister<
+    ) -> ReadWriteRegister<
         u32,
         caliptra_mcu_registers_generated::otp_ctrl::bits::ErrCodeRegT::Register,
     > {
-        caliptra_emu_bus::ReadWriteRegister::new(self.dai_err_code)
+        self.dai_err_code().into()
     }
 
     fn read_dai_wdata_rf_direct_access_wdata_0(&mut self) -> RvData {
-        self.direct_access_buffer
+        self.fc_read(DIRECT_ACCESS_WDATA_0)
     }
 
     fn write_dai_wdata_rf_direct_access_wdata_0(&mut self, val: RvData) {
-        self.direct_access_buffer = val;
+        self.fc_write(DIRECT_ACCESS_WDATA_0, val);
+    }
+
+    fn read_dai_wdata_rf_direct_access_wdata_1(&mut self) -> RvData {
+        self.fc_read(DIRECT_ACCESS_WDATA_1)
     }
 
     fn write_dai_wdata_rf_direct_access_wdata_1(&mut self, val: RvData) {
-        self.direct_access_buffer_hi = val;
+        self.fc_write(DIRECT_ACCESS_WDATA_1, val);
+    }
+
+    #[cfg(hw_rev = "latest")]
+    fn read_secret_digest_read_lock(
+        &mut self,
+    ) -> ReadWriteRegister<
+        u32,
+        caliptra_mcu_registers_generated::otp_ctrl::bits::SecretDigestReadLock::Register,
+    > {
+        self.fc_read(SECRET_DIGEST_READ_LOCK).into()
+    }
+
+    #[cfg(hw_rev = "latest")]
+    fn write_secret_digest_read_lock(
+        &mut self,
+        val: ReadWriteRegister<
+            u32,
+            caliptra_mcu_registers_generated::otp_ctrl::bits::SecretDigestReadLock::Register,
+        >,
+    ) {
+        self.fc_write(SECRET_DIGEST_READ_LOCK, val.reg.get());
+    }
+
+    #[cfg(hw_rev = "latest")]
+    fn write_manuf_pk_hash_volatile_lock(&mut self, val: RvData) {
+        self.generated.write_manuf_pk_hash_volatile_lock(val);
+        if val & 1 != 0 {
+            let start = fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_0.byte_offset;
+            let end = fuses::OTP_CPTRA_CORE_PQC_KEY_TYPE_0.byte_offset
+                + fuses::OTP_CPTRA_CORE_PQC_KEY_TYPE_0.byte_size;
+            self.fuse_controller.lock_writes(start..end);
+        }
+    }
+
+    #[cfg(hw_rev = "latest")]
+    fn write_vendor_pk_hash_volatile_lock(&mut self, val: RvData) {
+        self.generated.write_vendor_pk_hash_volatile_lock(val);
+        // Production hash/PQC pairs are contiguous; bit 0 protects slot 1.
+        let start = fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_1.byte_offset;
+        let size = fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_2.byte_offset - start;
+        for slot in (0..15).filter(|slot| val & (1 << slot) != 0) {
+            let slot_start = start + slot * size;
+            self.fuse_controller
+                .lock_writes(slot_start..slot_start + size);
+        }
     }
 
     /// Called by Bus::poll() to indicate that time has passed
@@ -586,179 +635,14 @@ impl caliptra_mcu_emulator_registers_generated::otp::OtpPeripheral for Otp {
             }
         }
 
-        if self.direct_access_cmd.reg.get() == 0 {
-            return;
-        }
-
-        // Clear any previous DAI error before processing a new command.
-        self.dai_err_code = 0;
-
-        if self.direct_access_cmd.reg.read(DirectAccessCmd::Wr) == 1 {
-            let use_64 = is_64bit_granule(self.direct_access_address as usize);
-            // Align address to the access granule (mask low 2 or 3 bits)
-            let addr = if use_64 {
-                (self.direct_access_address & 0xffff_fff8) as usize
-            } else {
-                (self.direct_access_address & 0xffff_fffc) as usize
-            };
-
-            #[cfg(hw_rev = "latest")]
-            let write_locked = self.vendor_hash_write_locked(addr);
-            #[cfg(hw_rev = "2.1")]
-            let write_locked = false;
-
-            let mut blank_error = false;
-            if !write_locked && addr + 4 <= TOTAL_SIZE {
-                let mut partitions = self.partitions.borrow_mut();
-                let current_lo = u32::from_le_bytes([
-                    partitions[addr],
-                    partitions[addr + 1],
-                    partitions[addr + 2],
-                    partitions[addr + 3],
-                ]);
-
-                // Blank check: writing must not attempt to clear already-set bits
-                if (current_lo & self.direct_access_buffer) != current_lo {
-                    blank_error = true;
-                }
-
-                if use_64 && addr + 8 <= TOTAL_SIZE {
-                    let current_hi = u32::from_le_bytes([
-                        partitions[addr + 4],
-                        partitions[addr + 5],
-                        partitions[addr + 6],
-                        partitions[addr + 7],
-                    ]);
-                    if (current_hi & self.direct_access_buffer_hi) != current_hi {
-                        blank_error = true;
-                    }
-
-                    if !blank_error {
-                        // OTP can only burn bits from 0 to 1, never clear bits.
-                        let mut new_lo = current_lo | self.direct_access_buffer;
-                        let mut new_hi = current_hi | self.direct_access_buffer_hi;
-                        if let Some(key) = scramble_key_for_addr(addr) {
-                            let plaintext = ((new_hi as u64) << 32) | new_lo as u64;
-                            let scrambled = caliptra_mcu_otp_digest::otp_scramble(plaintext, key);
-                            new_lo = scrambled as u32;
-                            new_hi = (scrambled >> 32) as u32;
-                        }
-                        partitions[addr..addr + 4].copy_from_slice(&new_lo.to_le_bytes());
-                        partitions[addr + 4..addr + 8].copy_from_slice(&new_hi.to_le_bytes());
-                    }
-                } else if !blank_error {
-                    let new_lo = current_lo | self.direct_access_buffer;
-                    partitions[addr..addr + 4].copy_from_slice(&new_lo.to_le_bytes());
-                }
-            }
-
-            if write_locked {
-                self.dai_err_code = OTP_ERR_ACCESS;
-            } else if blank_error {
-                self.dai_err_code = OTP_ERR_MACRO_WRITE_BLANK;
-            }
-            if self.dai_err_code != 0 {
-                self.status
-                    .reg
-                    .set(OtpStatus::DaiIdle::SET.value | OtpStatus::DaiError::SET.value);
-            }
-
-            self.log_dai(|| {
-                format!(
-                    "DAI WR  @ 0x{:04x}: data=0x{:08x}_{:08x}{}",
-                    addr,
-                    self.direct_access_buffer_hi,
-                    self.direct_access_buffer,
-                    match self.dai_err_code {
-                        OTP_ERR_ACCESS => " (access error)",
-                        OTP_ERR_MACRO_WRITE_BLANK => " (blank error)",
-                        _ => "",
-                    }
-                )
-            });
-            // reset direct access
-            self.direct_access_cmd.reg.set(0);
-            self.direct_access_address = 0;
-            self.direct_access_buffer = 0;
-            self.direct_access_buffer_hi = 0;
-        } else if self.direct_access_cmd.reg.read(DirectAccessCmd::Rd) == 1 {
-            self.direct_access_cmd.reg.set(0);
-            let use_64 = is_64bit_granule(self.direct_access_address as usize);
-            // Align address to the access granule (mask low 2 or 3 bits).
-            let addr = if use_64 {
-                (self.direct_access_address & 0xffff_fff8) as usize
-            } else {
-                (self.direct_access_address & 0xffff_fffc) as usize
-            };
-            if addr + 4 <= TOTAL_SIZE {
-                let mut buf = [0; 4];
-                let partitions = self.partitions.borrow();
-                if let Some(key) = scramble_key_for_addr(addr) {
-                    // Scrambled partitions use 8-byte granules. Align the read
-                    // to the 8-byte boundary so the DAI read data registers hold
-                    // the whole granule, matching hardware behavior.
-                    buf.copy_from_slice(&partitions[addr..addr + 4]);
-                    let lo = u32::from_le_bytes(buf);
-                    buf.copy_from_slice(&partitions[addr + 4..addr + 8]);
-                    let hi = u32::from_le_bytes(buf);
-                    let scrambled = ((hi as u64) << 32) | lo as u64;
-                    let plaintext = caliptra_mcu_otp_digest::otp_unscramble(scrambled, key);
-                    self.direct_access_buffer = plaintext as u32;
-                    self.direct_access_buffer_hi = (plaintext >> 32) as u32;
-                } else {
-                    buf.copy_from_slice(&partitions[addr..addr + 4]);
-                    self.direct_access_buffer = u32::from_le_bytes(buf);
-                    if use_64 && addr + 8 <= TOTAL_SIZE {
-                        buf.copy_from_slice(&partitions[addr + 4..addr + 8]);
-                        self.direct_access_buffer_hi = u32::from_le_bytes(buf);
-                    } else {
-                        self.direct_access_buffer_hi = 0;
-                    }
-                }
-            }
-            self.log_dai(|| {
-                format!(
-                    "DAI RD  @ 0x{:04x}: data=0x{:08x}_{:08x}",
-                    addr, self.direct_access_buffer_hi, self.direct_access_buffer
-                )
-            });
-            // reset direct access
-            self.direct_access_cmd.reg.set(0);
-            self.direct_access_address = 0;
-        } else if self.direct_access_cmd.reg.read(DirectAccessCmd::Digest) == 1 {
-            // clear bottom two bits
-            let addr = (self.direct_access_address & 0xffff_fffc) as usize;
-            if let Some(partition) = fuses::OTP_PARTITIONS
-                .iter()
-                .position(|p| addr == p.byte_offset)
-            {
-                let p = &fuses::OTP_PARTITIONS[partition];
-                // Only schedule digest calculation for partitions that have a digest
-                if p.sw_digest || p.hw_digest {
-                    self.calculate_digests_on_reset.insert(partition);
-                }
-            }
-            self.log_dai(|| {
-                format!(
-                    "DAI DIG @ 0x{:04x}: partition={:?}",
-                    addr,
-                    fuses::OTP_PARTITIONS
-                        .iter()
-                        .position(|p| addr == p.byte_offset)
-                )
-            });
-        }
-
-        // Set idle status so that users know operations have completed.
-        // Only set plain idle if no error was flagged earlier in this poll.
-        if self.dai_err_code == 0 {
-            self.status.reg.set(OtpStatus::DaiIdle::SET.value);
-        }
+        self.flush_dai_log();
     }
 
     /// Called by Bus::warm_reset() to reset the device.
     fn warm_reset(&mut self) {
-        self.calculate_digests().unwrap();
+        self.pending_log = None;
+        self.fuse_controller.warm_reset();
+        self.latch_digests().unwrap();
     }
 }
 
@@ -772,52 +656,164 @@ fn swap_endianness(value: &mut [u8]) {
 #[cfg(test)]
 mod test {
     use super::*;
+    use caliptra_emu_bus::Clock;
+    use caliptra_emu_periph::dma::{axi_root_bus::AxiRootBus, otp_fc::DaiError};
+    use caliptra_emu_periph::{CaliptraRootBus, CaliptraRootBusArgs};
     use caliptra_mcu_emulator_registers_generated::otp::OtpPeripheral;
+    use std::ops::{Deref, DerefMut};
     #[allow(unused_imports)]
     use tock_registers::interfaces::{Readable, Writeable};
 
     const HEK_RATCHET_SEED_SIZE: usize = 32;
 
+    /// An OTP that is shared with a Caliptra whose CPU does not run.
+    struct TestOtp {
+        otp: Otp,
+        clock: Rc<Clock>,
+        caliptra: CaliptraRootBus,
+    }
+
+    impl TestOtp {
+        fn new(args: OtpArgs) -> Result<Self, std::io::Error> {
+            let clock = Rc::new(Clock::new());
+            let caliptra = CaliptraRootBus::new(CaliptraRootBusArgs {
+                clock: clock.clone(),
+                fuse_partitions: Otp::fuse_partitions(),
+                ..Default::default()
+            });
+            Ok(Self {
+                otp: Otp::new(caliptra.fuse_controller(), args)?,
+                clock,
+                caliptra,
+            })
+        }
+
+        /// Advance Caliptra's clock, which DAI commands run on, and poll.
+        fn poll(&mut self) {
+            self.clock
+                .increment_and_process_timer_actions(100, &mut self.caliptra);
+            self.otp.poll();
+        }
+
+        /// Write a fuse controller register over Caliptra's AXI bus.
+        fn caliptra_write(&mut self, offset: RvAddr, val: RvData) {
+            let addr = AxiRootBus::OTC_FC_OFFSET + u64::from(offset);
+            self.caliptra
+                .dma
+                .axi
+                .write(RvSize::Word, addr, val)
+                .unwrap();
+        }
+    }
+
+    impl Deref for TestOtp {
+        type Target = Otp;
+
+        fn deref(&self) -> &Otp {
+            &self.otp
+        }
+    }
+
+    impl DerefMut for TestOtp {
+        fn deref_mut(&mut self) -> &mut Otp {
+            &mut self.otp
+        }
+    }
+
+    fn wait_dai_idle(otp: &mut TestOtp) {
+        for _ in 0..100 {
+            otp.poll();
+            if otp.dai_status() & OtpStatus::DaiIdle::SET.value != 0 {
+                return;
+            }
+        }
+        panic!("DAI is stuck");
+    }
+
+    #[test]
+    fn test_mcu_sees_fuses_programmed_by_caliptra() {
+        let mut otp = TestOtp::new(OtpArgs::default()).unwrap();
+        let fe = fuses::SECRET_PROD_PARTITION_0_BYTE_OFFSET as u32;
+        otp.caliptra_write(DIRECT_ACCESS_WDATA_0, 0x1234);
+        otp.caliptra_write(DIRECT_ACCESS_WDATA_1, 0x5678);
+        otp.caliptra_write(DIRECT_ACCESS_ADDRESS, fe);
+        otp.caliptra_write(DIRECT_ACCESS_CMD, DaiCmd::Write as u32);
+        // Caliptra's command also makes the DAI busy for the MCU.
+        assert_eq!(otp.dai_status(), OtpStatus::DaiIdle::CLEAR.value);
+        wait_dai_idle(&mut otp);
+        otp.caliptra_write(DIRECT_ACCESS_CMD, DaiCmd::Digest as u32);
+        wait_dai_idle(&mut otp);
+
+        assert_eq!(dai_read_pair(&mut otp, fe), (0x1234, 0x5678));
+        assert_ne!(dai_read_pair(&mut otp, fe + 8), (0, 0));
+    }
+
+    /// caliptra-mcu-sw#2455
+    #[test]
+    fn test_direct_access_regwen() {
+        let mut otp = TestOtp::new(OtpArgs::default()).unwrap();
+        let addr = fuses::VENDOR_TEST_PARTITION_BYTE_OFFSET;
+        assert_eq!(otp.read_direct_access_regwen().reg.get(), 1);
+
+        otp.caliptra_write(DIRECT_ACCESS_REGWEN, 0);
+        otp.write_direct_access_regwen(1u32.into());
+        assert_eq!(otp.read_direct_access_regwen().reg.get(), 0);
+        dai_write(&mut otp, addr as u32, 1);
+        assert_eq!(otp.partitions.borrow()[addr], 0);
+
+        otp.warm_reset();
+        assert_eq!(otp.read_direct_access_regwen().reg.get(), 1);
+        dai_write(&mut otp, addr as u32, 1);
+        assert_eq!(otp.partitions.borrow()[addr], 1);
+    }
+
+    #[test]
+    fn test_dai_log() {
+        let mut otp = TestOtp::new(OtpArgs::default()).unwrap();
+        let log = otp.enable_dai_log();
+        let addr = fuses::VENDOR_TEST_PARTITION_BYTE_OFFSET as u32;
+        dai_write(&mut otp, addr, 0xf);
+        dai_write(&mut otp, addr, 0x1);
+        assert_eq!(dai_read(&mut otp, addr), 0xf);
+        assert_eq!(
+            *log.borrow(),
+            [
+                format!("DAI WR  @ 0x{addr:04x}: data=0x00000000_0000000f"),
+                format!("DAI WR  @ 0x{addr:04x}: data=0x00000000_00000001 (MacroWriteBlankError)"),
+                format!("DAI RD  @ 0x{addr:04x}: data=0x00000000_0000000f"),
+            ]
+        );
+    }
+
     #[test]
     fn preserves_raw_soc_manifest_svn_limits_unless_overridden() {
-        let clock = Clock::new();
         let offset = fuses::OTP_CPTRA_CORE_SOC_MANIFEST_MAX_SVN.byte_offset;
         let mut raw = vec![0; fuses::LIFE_CYCLE_BYTE_OFFSET + fuses::LIFE_CYCLE_BYTE_SIZE];
         raw[offset] = 7;
-        let preserved = Otp::new(
-            &clock,
-            OtpArgs {
-                raw_memory: Some(raw.clone()),
-                ..Default::default()
-            },
-        )
+        let preserved = TestOtp::new(OtpArgs {
+            raw_memory: Some(raw.clone()),
+            ..Default::default()
+        })
         .unwrap();
         assert_eq!(preserved.partitions.borrow()[offset], 7);
-        let overridden = Otp::new(
-            &clock,
-            OtpArgs {
-                raw_memory: Some(raw),
-                soc_manifest_max_svn: Some(0),
-                ..Default::default()
-            },
-        )
+        let overridden = TestOtp::new(OtpArgs {
+            raw_memory: Some(raw),
+            soc_manifest_max_svn: Some(0),
+            ..Default::default()
+        })
         .unwrap();
         assert_eq!(overridden.partitions.borrow()[offset], 0);
-        let default = Otp::new(&clock, OtpArgs::default()).unwrap();
+        let default = TestOtp::new(OtpArgs::default()).unwrap();
         assert_eq!(default.partitions.borrow()[offset], 0);
     }
 
     #[test]
     fn test_soc_manifest_svn_initialization_preserves_runtime_svn() {
-        let clock = Clock::new();
-        let otp = Otp::new(
-            &clock,
-            OtpArgs {
-                soc_manifest_svn: Some(9),
-                soc_manifest_max_svn: Some(13),
-                ..Default::default()
-            },
-        )
+        let otp = TestOtp::new(OtpArgs {
+            soc_manifest_svn: Some(9),
+            soc_manifest_max_svn: Some(13),
+            ..Default::default()
+        })
         .unwrap();
         let partitions = otp.partitions.borrow();
         let runtime = fuses::OTP_CPTRA_CORE_RUNTIME_SVN.byte_offset;
@@ -830,17 +826,13 @@ mod test {
 
     #[test]
     fn test_bootup() {
-        let clock = Clock::new();
-        let mut otp = Otp::new(
-            &clock,
-            OtpArgs {
-                vendor_pqc_type: Some(FwVerificationPqcKeyType::MLDSA),
-                ..Default::default()
-            },
-        )
+        let mut otp = TestOtp::new(OtpArgs {
+            vendor_pqc_type: Some(FwVerificationPqcKeyType::MLDSA),
+            ..Default::default()
+        })
         .unwrap();
         // simulate post-bootup flow
-        assert_eq!(otp.status.reg.get(), OtpStatus::DaiIdle::SET.value);
+        assert_eq!(otp.dai_status(), OtpStatus::DaiIdle::SET.value);
         otp.write_integrity_check_period(0x3_FFFFu32);
         otp.write_consistency_check_period(0x3FF_FFFFu32);
         otp.write_check_timeout(0b10_0000u32);
@@ -848,7 +840,7 @@ mod test {
         // one-off integrity check
         otp.write_check_trigger(0b11u32.into());
         // simulate post-bootup flow
-        assert_eq!(otp.status.reg.get(), OtpStatus::DaiIdle::SET.value);
+        assert_eq!(otp.dai_status(), OtpStatus::DaiIdle::SET.value);
         otp.write_integrity_check_period(0x3_FFFFu32);
         otp.write_consistency_check_period(0x3FF_FFFFu32);
         otp.write_check_timeout(0b10_0000u32);
@@ -873,41 +865,30 @@ mod test {
             fuses::OTP_CPTRA_CORE_IDEVID_CERT_IDEVID_ATTR.byte_offset + SERIAL_NUMBER_OFFSET;
         let serial_number = [0xA5; 16];
 
-        let clock = Clock::new();
-        let otp = Otp::new(
-            &clock,
-            OtpArgs {
-                idevid_manufacturer_serial_number: Some(serial_number),
-                ..Default::default()
-            },
-        )
+        let otp = TestOtp::new(OtpArgs {
+            idevid_manufacturer_serial_number: Some(serial_number),
+            ..Default::default()
+        })
         .unwrap();
         assert_eq!(&otp.partitions.borrow()[start..start + 16], &serial_number);
 
         let mut raw_memory = vec![0u8; TOTAL_SIZE];
         raw_memory[start..start + 16].fill(0x5A);
-        let otp = Otp::new(
-            &clock,
-            OtpArgs {
-                raw_memory: Some(raw_memory),
-                idevid_manufacturer_serial_number: Some(serial_number),
-                ..Default::default()
-            },
-        )
+        let otp = TestOtp::new(OtpArgs {
+            raw_memory: Some(raw_memory),
+            idevid_manufacturer_serial_number: Some(serial_number),
+            ..Default::default()
+        })
         .unwrap();
         assert_eq!(&otp.partitions.borrow()[start..start + 16], &[0x5A; 16]);
     }
 
     #[test]
     fn test_write_and_read() {
-        let clock = Clock::new();
-        let mut otp = Otp::new(
-            &clock,
-            OtpArgs {
-                vendor_pqc_type: Some(FwVerificationPqcKeyType::MLDSA),
-                ..Default::default()
-            },
-        )
+        let mut otp = TestOtp::new(OtpArgs {
+            vendor_pqc_type: Some(FwVerificationPqcKeyType::MLDSA),
+            ..Default::default()
+        })
         .unwrap();
 
         // Only write the data portion (32-bit granule). The last 8 bytes are
@@ -915,7 +896,7 @@ mod test {
         let data_words = (fuses::VENDOR_TEST_PARTITION_BYTE_SIZE - 8) / 4;
 
         // write the vendor partition data area
-        assert_eq!(otp.status.reg.get(), OtpStatus::DaiIdle::SET.value);
+        assert_eq!(otp.dai_status(), OtpStatus::DaiIdle::SET.value);
         for i in 0..data_words {
             otp.write_dai_wdata_rf_direct_access_wdata_0(i as u32);
             otp.write_direct_access_address(
@@ -923,34 +904,34 @@ mod test {
             );
             otp.write_direct_access_cmd(2u32.into());
             // wait for idle
-            assert_eq!(otp.status.reg.get(), OtpStatus::DaiIdle::CLEAR.value);
+            assert_eq!(otp.dai_status(), OtpStatus::DaiIdle::CLEAR.value);
             for _ in 0..1000 {
-                if otp.status.reg.read(OtpStatus::DaiIdle) != 0 {
+                if otp.dai_status() & OtpStatus::DaiIdle::SET.value != 0 {
                     break;
                 }
                 otp.poll();
             }
             // check that we are idle with no errors
-            assert_eq!(otp.status.reg.get(), OtpStatus::DaiIdle::SET.value);
+            assert_eq!(otp.dai_status(), OtpStatus::DaiIdle::SET.value);
         }
 
         // read the vendor partition data area
-        assert_eq!(otp.status.reg.get(), OtpStatus::DaiIdle::SET.value);
+        assert_eq!(otp.dai_status(), OtpStatus::DaiIdle::SET.value);
         for i in 0..data_words {
             otp.write_direct_access_address(
                 ((fuses::VENDOR_TEST_PARTITION_BYTE_OFFSET + i * 4) as u32).into(),
             );
             otp.write_direct_access_cmd(1u32.into());
             // wait for idle
-            assert_eq!(otp.status.reg.get(), OtpStatus::DaiIdle::CLEAR.value);
+            assert_eq!(otp.dai_status(), OtpStatus::DaiIdle::CLEAR.value);
             for _ in 0..1000 {
-                if otp.status.reg.read(OtpStatus::DaiIdle) != 0 {
+                if otp.dai_status() & OtpStatus::DaiIdle::SET.value != 0 {
                     break;
                 }
                 otp.poll();
             }
             // check that we are idle with no errors
-            assert_eq!(otp.status.reg.get(), OtpStatus::DaiIdle::SET.value);
+            assert_eq!(otp.dai_status(), OtpStatus::DaiIdle::SET.value);
             // read the data
             let data = otp.read_dai_rdata_rf_direct_access_rdata_0();
             assert_eq!(data, i as u32);
@@ -959,71 +940,37 @@ mod test {
 
     #[test]
     fn test_digest() {
-        let clock = Clock::new();
-        let mut otp = Otp::new(
-            &clock,
-            OtpArgs {
-                vendor_pqc_type: Some(FwVerificationPqcKeyType::MLDSA),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let mut otp = TestOtp::new(OtpArgs::default()).unwrap();
+        let addr = fuses::SW_TEST_UNLOCK_PARTITION_BYTE_OFFSET as u32;
+        dai_write(&mut otp, addr, 0x1234);
+        otp.write_direct_access_address(addr.into());
+        otp.write_direct_access_cmd((DaiCmd::Digest as u32).into());
+        wait_dai_idle(&mut otp);
+        assert_eq!(otp.dai_err_code(), 0);
 
-        // Only write the data portion (exclude the 8-byte digest field)
-        let data_words = (fuses::VENDOR_TEST_PARTITION_BYTE_SIZE - 8) / 4;
-        assert_eq!(otp.status.reg.get(), OtpStatus::DaiIdle::SET.value);
-        for i in 0..data_words {
-            otp.write_dai_wdata_rf_direct_access_wdata_0(i as u32);
-            otp.write_direct_access_address(
-                ((fuses::VENDOR_TEST_PARTITION_BYTE_OFFSET + i * 4) as u32).into(),
-            );
-            otp.write_direct_access_cmd(2u32.into());
-            assert_eq!(otp.status.reg.get(), OtpStatus::DaiIdle::CLEAR.value);
-            for _ in 0..1000 {
-                if otp.status.reg.read(OtpStatus::DaiIdle) != 0 {
-                    break;
-                }
-                otp.poll();
-            }
-            assert_eq!(otp.status.reg.get(), OtpStatus::DaiIdle::SET.value);
-        }
-
-        // trigger a digest
-        otp.write_direct_access_address((fuses::VENDOR_TEST_PARTITION_BYTE_OFFSET as u32).into());
-        otp.write_direct_access_cmd(4u32.into());
-        assert_eq!(otp.status.reg.get(), OtpStatus::DaiIdle::CLEAR.value);
-        for _ in 0..1000 {
-            if otp.status.reg.read(OtpStatus::DaiIdle) != 0 {
-                break;
-            }
-            otp.poll();
-        }
-        assert_eq!(otp.status.reg.get(), OtpStatus::DaiIdle::SET.value);
-        // Digest should not be updated until warm_reset
-        let old_lo = otp.digests[18];
-        let old_hi = otp.digests[19];
+        let digest_offset = fuses::SW_TEST_UNLOCK_PARTITION.digest_offset.unwrap() as u32;
+        let digest = dai_read_pair(&mut otp, digest_offset);
+        assert_ne!(digest, (0, 0));
+        // The digest registers are only updated on reset.
+        assert_eq!(otp.digests[..2], [0, 0]);
         otp.warm_reset();
-        // After reset the digest should be computed and non-zero
-        assert_ne!(otp.digests[18], 0, "digest lo should be non-zero");
-        assert_ne!(otp.digests[19], 0, "digest hi should be non-zero");
-        assert!(
-            otp.digests[18] != old_lo || otp.digests[19] != old_hi,
-            "digest should change after reset"
-        );
+        assert_eq!(otp.digests[..2], [digest.0, digest.1]);
+
+        // Software has to compute and write the digest of this partition.
+        otp.write_direct_access_address((fuses::VENDOR_TEST_PARTITION_BYTE_OFFSET as u32).into());
+        otp.write_direct_access_cmd((DaiCmd::Digest as u32).into());
+        wait_dai_idle(&mut otp);
+        assert_eq!(otp.dai_err_code(), DaiError::AccessError as u32);
     }
 
     /// Write-then-rewrite: writing the same value should succeed (no blank error),
     /// but writing a value that would clear bits should fail with MacroWriteBlankError.
     #[test]
     fn test_blank_check() {
-        let clock = Clock::new();
-        let mut otp = Otp::new(
-            &clock,
-            OtpArgs {
-                vendor_pqc_type: Some(FwVerificationPqcKeyType::MLDSA),
-                ..Default::default()
-            },
-        )
+        let mut otp = TestOtp::new(OtpArgs {
+            vendor_pqc_type: Some(FwVerificationPqcKeyType::MLDSA),
+            ..Default::default()
+        })
         .unwrap();
         let addr = fuses::VENDOR_TEST_PARTITION_BYTE_OFFSET as u32;
 
@@ -1031,50 +978,50 @@ mod test {
         otp.write_dai_wdata_rf_direct_access_wdata_0(0xFF00_FF00);
         otp.write_direct_access_address(addr.into());
         otp.write_direct_access_cmd(2u32.into());
-        otp.poll();
+        wait_dai_idle(&mut otp);
         assert_eq!(
-            otp.status.reg.get(),
+            otp.dai_status(),
             OtpStatus::DaiIdle::SET.value,
             "first write should succeed"
         );
-        assert_eq!(otp.dai_err_code, 0);
+        assert_eq!(otp.dai_err_code(), 0);
 
         // Re-write same value: should succeed (OR produces same result)
         otp.write_dai_wdata_rf_direct_access_wdata_0(0xFF00_FF00);
         otp.write_direct_access_address(addr.into());
         otp.write_direct_access_cmd(2u32.into());
-        otp.poll();
+        wait_dai_idle(&mut otp);
         assert_eq!(
-            otp.status.reg.get(),
+            otp.dai_status(),
             OtpStatus::DaiIdle::SET.value,
             "rewrite of same value should succeed"
         );
-        assert_eq!(otp.dai_err_code, 0);
+        assert_eq!(otp.dai_err_code(), 0);
 
         // Write superset: should succeed (only setting more bits)
         otp.write_dai_wdata_rf_direct_access_wdata_0(0xFFFF_FFFF);
         otp.write_direct_access_address(addr.into());
         otp.write_direct_access_cmd(2u32.into());
-        otp.poll();
+        wait_dai_idle(&mut otp);
         assert_eq!(
-            otp.status.reg.get(),
+            otp.dai_status(),
             OtpStatus::DaiIdle::SET.value,
             "writing superset should succeed"
         );
-        assert_eq!(otp.dai_err_code, 0);
+        assert_eq!(otp.dai_err_code(), 0);
 
         // Write value that would clear bits: should fail
         otp.write_dai_wdata_rf_direct_access_wdata_0(0x0000_0001);
         otp.write_direct_access_address(addr.into());
         otp.write_direct_access_cmd(2u32.into());
-        otp.poll();
+        wait_dai_idle(&mut otp);
         assert_ne!(
-            otp.status.reg.get() & OtpStatus::DaiError::SET.value,
+            otp.dai_status() & OtpStatus::DaiError::SET.value,
             0,
             "clearing bits should produce DaiError"
         );
-        assert_eq!(otp.dai_err_code, OTP_ERR_MACRO_WRITE_BLANK);
-        assert_eq!(otp.dai_err_code, OTP_ERR_MACRO_WRITE_BLANK);
+        assert_eq!(otp.dai_err_code(), DaiError::MacroWriteBlankError as u32);
+        assert_eq!(otp.dai_err_code(), DaiError::MacroWriteBlankError as u32);
     }
 
     /// A failed DAI command reports its error code in the register that
@@ -1086,41 +1033,42 @@ mod test {
         use caliptra_mcu_emulator_registers_generated::otp::OtpBus;
         use caliptra_mcu_registers_generated::otp_ctrl::regs::OtpCtrl;
 
-        let clock = Clock::new();
-        let mut otp = Otp::new(&clock, OtpArgs::default()).unwrap();
+        let mut otp = TestOtp::new(OtpArgs::default()).unwrap();
         let addr = fuses::VENDOR_TEST_PARTITION_BYTE_OFFSET as u32;
         dai_write(&mut otp, addr, 0xf);
         // Clearing a set bit fails the blank check.
         dai_write(&mut otp, addr, 0x1);
 
         let mut bus = OtpBus {
-            periph: Box::new(otp),
+            periph: Box::new(otp.otp),
         };
         let partition_0 = std::mem::offset_of!(OtpCtrl, err_code_rf_err_code_0) as u32;
         let dai = partition_0 + 4 * DAI_ERR_CODE_INDEX as u32;
-        assert_eq!(bus.read(RvSize::Word, dai), Ok(OTP_ERR_MACRO_WRITE_BLANK));
+        assert_eq!(
+            bus.read(RvSize::Word, dai),
+            Ok(DaiError::MacroWriteBlankError as u32)
+        );
         assert_eq!(bus.read(RvSize::Word, partition_0), Ok(0));
     }
 
     /// A DAI error stays until the next command.
     #[test]
     fn test_dai_error_is_kept_until_next_command() {
-        let clock = Clock::new();
-        let mut otp = Otp::new(&clock, OtpArgs::default()).unwrap();
+        let mut otp = TestOtp::new(OtpArgs::default()).unwrap();
         let addr = fuses::VENDOR_TEST_PARTITION_BYTE_OFFSET as u32;
         dai_write(&mut otp, addr, 0xf);
         dai_write(&mut otp, addr, 0x1);
 
         otp.poll();
-        assert_eq!(otp.dai_err_code, OTP_ERR_MACRO_WRITE_BLANK);
+        assert_eq!(otp.dai_err_code(), DaiError::MacroWriteBlankError as u32);
         assert_eq!(
-            otp.status.reg.get(),
+            otp.dai_status(),
             OtpStatus::DaiIdle::SET.value | OtpStatus::DaiError::SET.value
         );
 
         assert_eq!(dai_read(&mut otp, addr), 0xf);
-        assert_eq!(otp.dai_err_code, 0);
-        assert_eq!(otp.status.reg.get(), OtpStatus::DaiIdle::SET.value);
+        assert_eq!(otp.dai_err_code(), 0);
+        assert_eq!(otp.dai_status(), OtpStatus::DaiIdle::SET.value);
     }
 
     #[test]
@@ -1148,8 +1096,7 @@ mod test {
                 fuses::OTP_CPTRA_CORE_PQC_KEY_TYPE_15,
             ),
         ] {
-            let clock = Clock::new();
-            let mut otp = Otp::new(&clock, OtpArgs::default()).unwrap();
+            let mut otp = TestOtp::new(OtpArgs::default()).unwrap();
             let addresses = [
                 hash.byte_offset,
                 hash.byte_offset + hash.byte_size - 4,
@@ -1157,7 +1104,7 @@ mod test {
             ];
             for addr in addresses {
                 dai_write(&mut otp, addr as u32, 1);
-                assert_eq!(otp.dai_err_code, 0);
+                assert_eq!(otp.dai_err_code(), 0);
             }
             if slot == 0 {
                 otp.write_manuf_pk_hash_volatile_lock(1);
@@ -1171,23 +1118,24 @@ mod test {
             for addr in addresses {
                 dai_write(&mut otp, addr as u32, 3);
                 assert_eq!(
-                    otp.dai_err_code, OTP_ERR_ACCESS,
+                    otp.dai_err_code(),
+                    DaiError::AccessError as u32,
                     "slot {slot}, addr {addr:#x}"
                 );
                 assert_eq!(
-                    otp.status.reg.get(),
+                    otp.dai_status(),
                     OtpStatus::DaiIdle::SET.value | OtpStatus::DaiError::SET.value,
                 );
                 assert_eq!(*otp.partitions.borrow(), original);
                 otp.poll();
-                assert_eq!(otp.dai_err_code, OTP_ERR_ACCESS);
+                assert_eq!(otp.dai_err_code(), DaiError::AccessError as u32);
                 assert_eq!(dai_read(&mut otp, addr as u32), 1);
-                assert_eq!(otp.dai_err_code, 0);
-                assert_eq!(otp.status.reg.get(), OtpStatus::DaiIdle::SET.value);
+                assert_eq!(otp.dai_err_code(), 0);
+                assert_eq!(otp.dai_status(), OtpStatus::DaiIdle::SET.value);
             }
             for addr in [hash.byte_offset - 4, pqc.byte_offset + pqc.byte_size] {
                 dai_write(&mut otp, addr as u32, 3);
-                assert_eq!(otp.dai_err_code, 0, "neighbor of slot {slot}: {addr:#x}");
+                assert_eq!(otp.dai_err_code(), 0, "neighbor of slot {slot}: {addr:#x}");
                 assert_eq!(dai_read(&mut otp, addr as u32), 3);
             }
         }
@@ -1196,60 +1144,59 @@ mod test {
     #[test]
     #[cfg(hw_rev = "latest")]
     fn test_vendor_pk_hash_lock_banks_are_independent() {
-        let clock = Clock::new();
-        let mut otp = Otp::new(&clock, OtpArgs::default()).unwrap();
+        let mut otp = TestOtp::new(OtpArgs::default()).unwrap();
         otp.write_manuf_pk_hash_volatile_lock(1 << 31);
         otp.write_vendor_pk_hash_volatile_lock((1 << 31) | 1);
 
         let manuf = fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_0.byte_offset as u32;
         dai_write(&mut otp, manuf, 1);
-        assert_eq!(otp.dai_err_code, 0);
+        assert_eq!(otp.dai_err_code(), 0);
         assert_eq!(dai_read(&mut otp, manuf), 1);
 
         otp.write_manuf_pk_hash_volatile_lock(1);
         dai_write(&mut otp, manuf, 3);
-        assert_eq!(otp.dai_err_code, OTP_ERR_ACCESS);
+        assert_eq!(otp.dai_err_code(), DaiError::AccessError as u32);
 
         let unlocked = fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_2.byte_offset as u32;
         dai_write(&mut otp, unlocked, 1);
-        assert_eq!(otp.dai_err_code, 0);
+        assert_eq!(otp.dai_err_code(), 0);
         assert_eq!(dai_read(&mut otp, unlocked), 1);
     }
 
     /// Helper: DAI write a 32-bit value at the given byte address.
-    fn dai_write(otp: &mut Otp, addr: u32, val: u32) {
+    fn dai_write(otp: &mut TestOtp, addr: u32, val: u32) {
         otp.write_dai_wdata_rf_direct_access_wdata_0(val);
         otp.write_direct_access_address(addr.into());
         otp.write_direct_access_cmd(2u32.into());
         for _ in 0..100 {
             otp.poll();
-            if otp.status.reg.read(OtpStatus::DaiIdle) != 0 {
+            if otp.dai_status() & OtpStatus::DaiIdle::SET.value != 0 {
                 break;
             }
         }
     }
 
     /// Helper: DAI write both data registers at the given byte address.
-    fn dai_write_pair(otp: &mut Otp, addr: u32, lo: u32, hi: u32) {
+    fn dai_write_pair(otp: &mut TestOtp, addr: u32, lo: u32, hi: u32) {
         otp.write_dai_wdata_rf_direct_access_wdata_0(lo);
         otp.write_dai_wdata_rf_direct_access_wdata_1(hi);
         otp.write_direct_access_address(addr.into());
         otp.write_direct_access_cmd(2u32.into());
         for _ in 0..100 {
             otp.poll();
-            if otp.status.reg.read(OtpStatus::DaiIdle) != 0 {
+            if otp.dai_status() & OtpStatus::DaiIdle::SET.value != 0 {
                 break;
             }
         }
     }
 
     /// Helper: DAI read both data registers from the given byte address.
-    fn dai_read_pair(otp: &mut Otp, addr: u32) -> (u32, u32) {
+    fn dai_read_pair(otp: &mut TestOtp, addr: u32) -> (u32, u32) {
         otp.write_direct_access_address(addr.into());
         otp.write_direct_access_cmd(1u32.into());
         for _ in 0..100 {
             otp.poll();
-            if otp.status.reg.read(OtpStatus::DaiIdle) != 0 {
+            if otp.dai_status() & OtpStatus::DaiIdle::SET.value != 0 {
                 break;
             }
         }
@@ -1260,13 +1207,12 @@ mod test {
     }
 
     /// Helper: DAI read a 32-bit value from the given byte address.
-    fn dai_read(otp: &mut Otp, addr: u32) -> u32 {
+    fn dai_read(otp: &mut TestOtp, addr: u32) -> u32 {
         dai_read_pair(otp, addr).0
     }
 
     #[test]
     fn test_hek_digest_and_zer_reads_use_64bit_granules() {
-        let clock = Clock::new();
         let digest = 0x1122_3344_5566_7788u64;
         let zer_marker = 0x99aa_bbcc_ddee_ff00u64;
         let hek_partition_offset = fuses::CPTRA_SS_LOCK_HEK_PROD_0.byte_offset;
@@ -1276,13 +1222,10 @@ mod test {
         raw_memory[digest_offset..digest_offset + 8].copy_from_slice(&digest.to_le_bytes());
         raw_memory[zer_offset..zer_offset + 8].copy_from_slice(&zer_marker.to_le_bytes());
 
-        let mut otp = Otp::new(
-            &clock,
-            OtpArgs {
-                raw_memory: Some(raw_memory),
-                ..Default::default()
-            },
-        )
+        let mut otp = TestOtp::new(OtpArgs {
+            raw_memory: Some(raw_memory),
+            ..Default::default()
+        })
         .unwrap();
 
         let (digest_lo, digest_hi) = dai_read_pair(&mut otp, digest_offset as u32);
@@ -1316,14 +1259,13 @@ mod test {
 
     #[test]
     fn test_hek_digest_and_zer_writes_use_64bit_granules() {
-        let clock = Clock::new();
         let digest = 0x1122_3344_5566_7788u64;
         let zer_marker = 0x99aa_bbcc_ddee_ff00u64;
         let hek_partition_offset = fuses::CPTRA_SS_LOCK_HEK_PROD_0.byte_offset;
         let seed_word_offset = hek_partition_offset + 4;
         let digest_offset = hek_partition_offset + HEK_RATCHET_SEED_SIZE;
         let zer_offset = digest_offset + 8;
-        let mut otp = Otp::new(&clock, OtpArgs::default()).unwrap();
+        let mut otp = TestOtp::new(OtpArgs::default()).unwrap();
 
         dai_write(&mut otp, seed_word_offset as u32, 0xa5a5_5a5a);
         assert_eq!(dai_read(&mut otp, seed_word_offset as u32), 0xa5a5_5a5a);
@@ -1334,7 +1276,7 @@ mod test {
             digest as u32,
             (digest >> 32) as u32,
         );
-        assert_eq!(otp.dai_err_code, 0);
+        assert_eq!(otp.dai_err_code(), 0);
         assert_eq!(
             dai_read_pair(&mut otp, digest_offset as u32),
             (digest as u32, (digest >> 32) as u32)
@@ -1346,7 +1288,7 @@ mod test {
             zer_marker as u32,
             (zer_marker >> 32) as u32,
         );
-        assert_eq!(otp.dai_err_code, 0);
+        assert_eq!(otp.dai_err_code(), 0);
         assert_eq!(
             dai_read_pair(&mut otp, zer_offset as u32),
             (zer_marker as u32, (zer_marker >> 32) as u32)
@@ -1355,8 +1297,7 @@ mod test {
 
     #[test]
     fn test_secret_partition_scrambling() {
-        let clock = Clock::new();
-        let mut otp = Otp::new(&clock, OtpArgs::default()).unwrap();
+        let mut otp = TestOtp::new(OtpArgs::default()).unwrap();
 
         // Write a known 64-bit value to the secret_manuf_partition via DAI
         let addr = fuses::SECRET_MANUF_PARTITION_BYTE_OFFSET;
@@ -1369,12 +1310,12 @@ mod test {
         otp.write_direct_access_address((addr as u32).into());
         otp.write_direct_access_cmd(2u32.into()); // write command
         for _ in 0..1000 {
-            if otp.status.reg.read(OtpStatus::DaiIdle) != 0 {
+            if otp.dai_status() & OtpStatus::DaiIdle::SET.value != 0 {
                 break;
             }
             otp.poll();
         }
-        assert_eq!(otp.status.reg.get(), OtpStatus::DaiIdle::SET.value);
+        assert_eq!(otp.dai_status(), OtpStatus::DaiIdle::SET.value);
 
         // Read raw memory (bypassing DAI) to verify scrambled storage
         let (raw_lo, raw_hi) = {
@@ -1406,12 +1347,12 @@ mod test {
         otp.write_direct_access_address((addr as u32).into());
         otp.write_direct_access_cmd(1u32.into()); // read command
         for _ in 0..1000 {
-            if otp.status.reg.read(OtpStatus::DaiIdle) != 0 {
+            if otp.dai_status() & OtpStatus::DaiIdle::SET.value != 0 {
                 break;
             }
             otp.poll();
         }
-        assert_eq!(otp.status.reg.get(), OtpStatus::DaiIdle::SET.value);
+        assert_eq!(otp.dai_status(), OtpStatus::DaiIdle::SET.value);
 
         let read_lo = otp.read_dai_rdata_rf_direct_access_rdata_0();
         let read_hi = otp.read_dai_rdata_rf_direct_access_rdata_1();
@@ -1421,16 +1362,12 @@ mod test {
 
     #[test]
     fn test_mcu_runtime_svn_otp_provisioning() {
-        let clock = Clock::new();
         #[cfg(hw_capability = "mcu-rt-svn-fuse")]
         {
-            let otp = Otp::new(
-                &clock,
-                OtpArgs {
-                    mcu_runtime_svn: Some(37),
-                    ..Default::default()
-                },
-            )
+            let otp = TestOtp::new(OtpArgs {
+                mcu_runtime_svn: Some(37),
+                ..Default::default()
+            })
             .unwrap();
             let start = fuses::OTP_MCU_RUNTIME_SVN.byte_offset;
             let len = fuses::OTP_MCU_RUNTIME_SVN.byte_size;
@@ -1439,26 +1376,20 @@ mod test {
                 &Otp::svn_to_bitmap(37)
             );
 
-            let err = Otp::new(
-                &clock,
-                OtpArgs {
-                    mcu_runtime_svn: Some(129),
-                    ..Default::default()
-                },
-            )
+            let err = TestOtp::new(OtpArgs {
+                mcu_runtime_svn: Some(129),
+                ..Default::default()
+            })
             .err()
             .expect("SVN > 128 should fail");
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         }
         #[cfg(not(hw_capability = "mcu-rt-svn-fuse"))]
         {
-            let err = Otp::new(
-                &clock,
-                OtpArgs {
-                    mcu_runtime_svn: Some(1),
-                    ..Default::default()
-                },
-            )
+            let err = TestOtp::new(OtpArgs {
+                mcu_runtime_svn: Some(1),
+                ..Default::default()
+            })
             .err()
             .expect("MCU runtime SVN should be unsupported on 2.1");
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
